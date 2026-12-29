@@ -6,6 +6,169 @@
 // Configuration - Update this with your Google Sheet ID
 const SHEET_ID = '1ijXeQPdci9xI1u622vikjA2xGlCRhIVNAPCf93Slg1A';
 const SHEET_NAME = 'Release Order Tracker';
+const JOB_LOCK_PROP_KEY = 'ACTIVE_JOB_LOCK';
+const JOB_LOCK_TTL_MS = 5 * 60 * 1000; // Auto-expire lock after 5 minutes
+const REQUEST_CACHE_TTL_SEC = 600; // 10 minutes idempotency window
+
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// ==================== GLOBAL JOB LOCK & IDEMPOTENCY HELPERS ====================
+function getActiveJobLock() {
+  const props = PropertiesService.getScriptProperties();
+  const raw = props.getProperty(JOB_LOCK_PROP_KEY);
+  if (!raw) return null;
+
+  try {
+    const job = JSON.parse(raw);
+    if (!job || !job.startedAt) {
+      props.deleteProperty(JOB_LOCK_PROP_KEY);
+      return null;
+    }
+    if (Date.now() - job.startedAt > JOB_LOCK_TTL_MS) {
+      props.deleteProperty(JOB_LOCK_PROP_KEY);
+      return null;
+    }
+    return job;
+  } catch (e) {
+    props.deleteProperty(JOB_LOCK_PROP_KEY);
+    return null;
+  }
+}
+
+function setActiveJobLock(jobObj) {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty(JOB_LOCK_PROP_KEY, JSON.stringify(jobObj));
+}
+
+function clearActiveJobLock(jobId) {
+  const props = PropertiesService.getScriptProperties();
+  if (!jobId) {
+    props.deleteProperty(JOB_LOCK_PROP_KEY);
+    return;
+  }
+  const current = getActiveJobLock();
+  if (!current || current.jobId === jobId) {
+    props.deleteProperty(JOB_LOCK_PROP_KEY);
+  }
+}
+
+function hasProcessedRequest(requestId) {
+  if (!requestId) return false;
+  try {
+    const cache = CacheService.getScriptCache();
+    return cache.get('req_' + requestId) === '1';
+  } catch (e) {
+    return false;
+  }
+}
+
+function markRequestProcessed(requestId) {
+  if (!requestId) return;
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put('req_' + requestId, '1', REQUEST_CACHE_TTL_SEC);
+  } catch (e) {
+    // Non-fatal
+  }
+}
+
+function normalizeText(val) {
+  return String(val || '').trim().toUpperCase().replace(/\s+/g, ' ');
+}
+
+function normalizeDateKey(val) {
+  if (val instanceof Date) {
+    return formatSheetDate(val);
+  }
+  return String(val || '').trim();
+}
+
+function makeAdFingerprint(publicationName, client, scheduledDateSS, size) {
+  return [
+    normalizeText(publicationName),
+    normalizeText(client),
+    normalizeDateKey(scheduledDateSS),
+    normalizeText(size)
+  ].join('||');
+}
+
+// Scans only the last 100 rows for matching Publication Name + Client + Scheduled Date + Size
+function findDuplicateAds(sheet, items) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1 || !items || !items.length) return [];
+
+  const numRows = Math.min(lastRow - 1, 100);
+  const startRow = lastRow - numRows + 1;
+  // Read columns A..J (1..10): A=roNumber, C=publicationName, E=client, F=scheduledDateSS, J=size
+  const values = sheet.getRange(startRow, 1, numRows, 10).getValues();
+
+  const existingByKey = {};
+  for (let i = 0; i < values.length; i++) {
+    const row = values[i];
+    const ro = String(row[0] || '').trim();
+    const pub = row[2];
+    const client = row[4];
+    const schedDate = row[5];
+    const size = row[9];
+    if (!pub && !client) continue;
+
+    const key = makeAdFingerprint(pub, client, schedDate, size);
+    if (!existingByKey[key]) {
+      existingByKey[key] = {
+        roNumber: ro,
+        publicationName: String(pub || '').trim(),
+        client: String(client || '').trim(),
+        scheduledDate: normalizeDateKey(schedDate),
+        size: String(size || '').trim()
+      };
+    }
+  }
+
+  const duplicates = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const key = makeAdFingerprint(item.publicationName, item.client, item.scheduledDateSS, item.size);
+    if (existingByKey[key]) {
+      duplicates.push({
+        existingRONumber: existingByKey[key].roNumber,
+        publicationName: existingByKey[key].publicationName,
+        client: existingByKey[key].client,
+        scheduledDate: existingByKey[key].scheduledDate,
+        size: existingByKey[key].size
+      });
+    }
+  }
+
+  return duplicates;
+}
+
+function checkDuplicateAdsEndpoint(items) {
+  try {
+    const sheet = getOrCreateSheet();
+    const duplicates = findDuplicateAds(sheet, items || []);
+    return jsonResponse({
+      success: true,
+      hasDuplicates: duplicates.length > 0,
+      duplicates: duplicates
+    });
+  } catch (error) {
+    return jsonResponse({
+      success: false,
+      message: error.toString()
+    });
+  }
+}
+
+function formatLockMessage(activeJob) {
+  const label = activeJob.type === 'batch'
+    ? ('A batch job (' + (activeJob.count || '?') + ' ROs)')
+    : 'A Single RO generation';
+  const elapsedSec = Math.max(1, Math.round((Date.now() - activeJob.startedAt) / 1000));
+  return label + ' is currently in progress (started ' + elapsedSec + 's ago). Please wait until it finishes.';
+}
 
 // ==================== MAIN HANDLER ====================
 function doGet(e) {
@@ -15,9 +178,18 @@ function doGet(e) {
     return getNextRONumber();
   }
 
+  if (action === 'getJobStatus') {
+    const activeJob = getActiveJobLock();
+    return jsonResponse({
+      success: true,
+      locked: Boolean(activeJob),
+      job: activeJob
+    });
+  }
+
   if (action === 'reserveBatchRONumbers') {
     const count = parseInt(e.parameter.count, 10) || 1;
-    return reserveBatchRONumbers(count);
+    return reserveBatchRONumbers(count, e.parameter.jobType, e.parameter.jobId);
   }
 
   // Action to fetch details of an existing RO
@@ -25,10 +197,10 @@ function doGet(e) {
     return fetchRODetails(e.parameter.roNumber);
   }
 
-  return ContentService.createTextOutput(JSON.stringify({
+  return jsonResponse({
     success: false,
     message: 'Invalid action'
-  })).setMimeType(ContentService.MimeType.JSON);
+  });
 }
 
 function doPost(e) {
@@ -37,16 +209,28 @@ function doPost(e) {
     const action = requestData.action;
 
     if (action === 'saveReleaseOrder') {
-      return saveReleaseOrder(requestData.data);
+      return saveReleaseOrder(requestData.data, requestData.requestId, requestData.jobId);
     }
 
     if (action === 'saveBatchReleaseOrders') {
-      return saveBatchReleaseOrders(requestData.data);
+      return saveBatchReleaseOrders(requestData.data, requestData.requestId, requestData.jobId);
     }
 
     if (action === 'reserveBatchRONumbers') {
       const count = parseInt(requestData.count, 10) || 1;
-      return reserveBatchRONumbers(count);
+      return reserveBatchRONumbers(count, requestData.jobType, requestData.jobId);
+    }
+
+    if (action === 'releaseJobLock') {
+      return releaseJobLockEndpoint(requestData.jobId);
+    }
+
+    if (action === 'forceUnlockJob') {
+      return forceUnlockJobEndpoint();
+    }
+
+    if (action === 'checkDuplicateAds') {
+      return checkDuplicateAdsEndpoint(requestData.items);
     }
 
     // Action to update an existing RO
@@ -54,16 +238,16 @@ function doPost(e) {
       return updateReleaseOrder(requestData.data);
     }
 
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: 'Invalid action'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: error.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 }
 
@@ -132,10 +316,10 @@ function getNextRONumber() {
   try {
     lock.waitLock(30000); // Wait up to 30s
   } catch (e) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: 'Server busy: Could not acquire lock'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 
   try {
@@ -144,38 +328,53 @@ function getNextRONumber() {
     const highestNum = getHighestROSequence(sheet, currentFY);
     const nextCount = (highestNum + 1).toString().padStart(4, '0');
     const nextRONumber = currentFY + '/' + nextCount;
+    const activeJob = getActiveJobLock();
 
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: true,
-      nextRONumber: nextRONumber
-    })).setMimeType(ContentService.MimeType.JSON);
+      nextRONumber: nextRONumber,
+      locked: Boolean(activeJob),
+      activeJob: activeJob
+    });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: error.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   } finally {
     lock.releaseLock();
   }
 }
 
-// ==================== RESERVE BATCH R.O. NUMBERS ====================
-// Called right after user reviews/approves the batch to atomically reserve N numbers
-function reserveBatchRONumbers(count) {
+// ==================== RESERVE BATCH / SINGLE R.O. NUMBERS (WITH GLOBAL LOCK) ====================
+// Called right before generating PDFs to atomically acquire the job lock and reserve N numbers
+function reserveBatchRONumbers(count, jobType, jobId) {
   if (!count || count < 1) count = 1;
+  const effectiveJobType = (jobType === 'single') ? 'single' : 'batch';
+  const effectiveJobId = jobId || Utilities.getUuid();
 
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
   } catch (e) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: 'Server busy: Could not acquire lock'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 
   try {
+    const activeJob = getActiveJobLock();
+    if (activeJob && activeJob.jobId !== effectiveJobId) {
+      return jsonResponse({
+        success: false,
+        locked: true,
+        job: activeJob,
+        message: formatLockMessage(activeJob)
+      });
+    }
+
     const sheet = getOrCreateSheet();
     const currentFY = getCurrentFinancialYear();
     const highestNum = getHighestROSequence(sheet, currentFY);
@@ -191,39 +390,95 @@ function reserveBatchRONumbers(count) {
     const startRO = currentFY + '/' + startNum.toString().padStart(4, '0');
     const endRO = currentFY + '/' + endNum.toString().padStart(4, '0');
 
-    return ContentService.createTextOutput(JSON.stringify({
+    setActiveJobLock({
+      jobId: effectiveJobId,
+      type: effectiveJobType,
+      count: count,
+      startRONumber: startRO,
+      endRONumber: endRO,
+      startedAt: Date.now()
+    });
+
+    return jsonResponse({
       success: true,
+      jobId: effectiveJobId,
       currentFY: currentFY,
       startNum: startNum,
       endNum: endNum,
       startRONumber: startRO,
       endRONumber: endRO,
       count: count
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: error.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   } finally {
     lock.releaseLock();
   }
 }
 
-// ==================== SAVE SINGLE RELEASE ORDER (THREAD-SAFE) ====================
-function saveReleaseOrder(data) {
+function releaseJobLockEndpoint(jobId) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+  } catch (e) {
+    return jsonResponse({ success: false, message: 'Server busy' });
+  }
+  try {
+    clearActiveJobLock(jobId);
+    return jsonResponse({ success: true, message: 'Job lock released' });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function forceUnlockJobEndpoint() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+  } catch (e) {
+    return jsonResponse({ success: false, message: 'Server busy' });
+  }
+  try {
+    clearActiveJobLock(null);
+    return jsonResponse({ success: true, message: 'Job lock forcefully cleared' });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ==================== SAVE SINGLE RELEASE ORDER (THREAD-SAFE & IDEMPOTENT) ====================
+function saveReleaseOrder(data, requestId, jobId) {
+  if (!data || !data.roNumber) {
+    return jsonResponse({
+      success: false,
+      message: 'Missing release order data or RO number'
+    });
+  }
+
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
   } catch (e) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: 'Server busy: Could not acquire lock'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 
   try {
+    if (requestId && hasProcessedRequest(requestId)) {
+      if (jobId) clearActiveJobLock(jobId);
+      return jsonResponse({
+        success: true,
+        duplicate: true,
+        message: 'Duplicate request ignored (already saved)'
+      });
+    }
+
     const sheet = getOrCreateSheet();
 
     sheet.appendRow([
@@ -244,44 +499,58 @@ function saveReleaseOrder(data) {
       data.sizeSS
     ]);
 
+    markRequestProcessed(requestId);
+
     // Clear script property reservation if current RO meets or exceeds it
     updateReservationPropertyAfterSave(sheet);
+    if (jobId) clearActiveJobLock(jobId);
 
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: true,
       message: 'Release order saved successfully'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: error.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   } finally {
     lock.releaseLock();
   }
 }
 
-// ==================== SAVE BATCH RELEASE ORDERS (ATOMIC BULK WRITE) ====================
-function saveBatchReleaseOrders(dataList) {
+// ==================== SAVE BATCH RELEASE ORDERS (ATOMIC BULK WRITE & IDEMPOTENT) ====================
+function saveBatchReleaseOrders(dataList, requestId, jobId) {
   if (!dataList || !Array.isArray(dataList) || dataList.length === 0) {
-    return ContentService.createTextOutput(JSON.stringify({
+    if (jobId) clearActiveJobLock(jobId);
+    return jsonResponse({
       success: false,
       message: 'No data provided to save'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
   } catch (e) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: 'Server busy: Could not acquire lock'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   }
 
   try {
+    if (requestId && hasProcessedRequest(requestId)) {
+      if (jobId) clearActiveJobLock(jobId);
+      return jsonResponse({
+        success: true,
+        duplicate: true,
+        count: dataList.length,
+        message: 'Duplicate batch request ignored (already saved)'
+      });
+    }
+
     const sheet = getOrCreateSheet();
 
     // Sort strictly in ascending order by RO number suffix
@@ -322,20 +591,23 @@ function saveBatchReleaseOrders(dataList) {
     // Single atomic write to Google Sheets - zero omitted rows, guaranteed ascending order
     sheet.getRange(startRow, 1, numRows, numCols).setValues(rows);
 
+    markRequestProcessed(requestId);
+
     // Update or clear reservations
     updateReservationPropertyAfterSave(sheet);
+    if (jobId) clearActiveJobLock(jobId);
 
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: true,
       count: numRows,
       message: numRows + ' Release orders saved successfully in batch'
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({
+    return jsonResponse({
       success: false,
       message: error.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
+    });
   } finally {
     lock.releaseLock();
   }

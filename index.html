@@ -907,6 +907,14 @@
             </div>
         </div>
 
+        <!-- ==================== GLOBAL JOB LOCK BANNER ==================== -->
+        <div id="jobLockBanner" style="display: none; background: #fffbeb; border: 1px solid #f59e0b; border-radius: 10px; padding: 12px 16px; margin-bottom: 18px; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; color: #92400e;">
+            <span id="jobLockMessage">🔒 Another generation job is currently in progress. Please wait...</span>
+            <button type="button" onclick="forceUnlockJob()" style="background: #f59e0b; color: #fff; border: none; padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;">
+                Force Unlock
+            </button>
+        </div>
+
         <!-- ==================== SINGLE MODE VIEW ==================== -->
         <div id="singleModeContainer">
             <div id="correctionSearch" style="display: none;">
@@ -1279,10 +1287,73 @@
         let currentTab = 'single';
         let isEditMode = false;
         let isSafeDevMode = false; // DEFAULT: LIVE MODE (Safe Dev Mode OFF)
+        let isSubmitting = false;
         let nextRONumber = null;
         let selectedBatchFile = null;
         let extractedBatchRows = [];
         let hasServerKey = false;
+
+        function generateUniqueId() {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+                return window.crypto.randomUUID();
+            }
+            return 'id-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+        }
+
+        function updateJobLockBanner(activeJob) {
+            const banner = document.getElementById('jobLockBanner');
+            const msg = document.getElementById('jobLockMessage');
+            if (!banner || !msg) return;
+
+            if (activeJob) {
+                const label = activeJob.type === 'batch'
+                    ? `A batch job (${activeJob.count || '?'} ROs)`
+                    : 'A Single RO generation';
+                const elapsedSec = activeJob.startedAt
+                    ? Math.max(1, Math.round((Date.now() - activeJob.startedAt) / 1000))
+                    : 0;
+                msg.textContent = `🔒 ${label} is currently in progress${elapsedSec ? ` (started ${elapsedSec}s ago)` : ''}. Please wait until it finishes (auto-expires after 5 min).`;
+                banner.style.display = 'flex';
+            } else {
+                banner.style.display = 'none';
+            }
+        }
+
+        async function releaseJobLock(jobId) {
+            if (!jobId) return;
+            try {
+                await fetch(GOOGLE_APPS_SCRIPT_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({ action: 'releaseJobLock', jobId: jobId })
+                });
+            } catch (err) {
+                console.warn('Could not release job lock (will auto-expire):', err);
+            }
+        }
+
+        async function forceUnlockJob() {
+            if (!confirm('Only force unlock if you are sure no one else is currently generating an RO or batch job. Continue?')) {
+                return;
+            }
+            try {
+                const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({ action: 'forceUnlockJob' })
+                });
+                const result = await response.json();
+                if (result.success) {
+                    updateJobLockBanner(null);
+                    showStatus('success', 'Generation lock cleared. You can now proceed.');
+                    await fetchNextRONumber();
+                } else {
+                    showStatus('error', result.message || 'Could not clear lock.');
+                }
+            } catch (err) {
+                showStatus('error', 'Failed to clear lock: ' + err.message);
+            }
+        }
 
         function toggleSafeMode(enabled) {
             isSafeDevMode = enabled;
@@ -1464,17 +1535,19 @@
         // ==================== FETCH NEXT R.O. NUMBER ====================
         async function fetchNextRONumber() {
             try {
-                const response = await fetch(GOOGLE_APPS_SCRIPT_URL + '?action=getNextRONumber');
+                const response = await fetch(GOOGLE_APPS_SCRIPT_URL + '?action=getNextRONumber&_t=' + Date.now());
                 const data = await response.json();
 
                 if (data.success) {
                     nextRONumber = data.nextRONumber;
                     document.getElementById('nextRONumber').textContent = nextRONumber;
+                    updateJobLockBanner(data.locked ? data.activeJob : null);
                     updateBatchSummaryPill();
                 } else {
                     throw new Error(data.message || 'Failed to fetch R.O. number');
                 }
             } catch (error) {
+                nextRONumber = null;
                 document.getElementById('nextRONumber').textContent = 'Error loading';
                 showStatus('error', 'Could not connect to Google Sheets. Check your Apps Script URL.');
                 console.error('Error fetching R.O. number:', error);
@@ -1926,51 +1999,91 @@
             };
         }
 
-        async function reserveBatchRONumbers(count) {
+        async function confirmIfDuplicateAds(items) {
+            if (!items || items.length === 0) return true;
+            try {
+                const payload = items.map(it => ({
+                    publicationName: it.publicationName,
+                    client: it.client,
+                    scheduledDateSS: it.scheduledDateSS,
+                    size: it.size
+                }));
+                const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({
+                        action: 'checkDuplicateAds',
+                        items: payload
+                    })
+                });
+                const result = await response.json();
+                if (result && result.success && result.hasDuplicates && result.duplicates.length > 0) {
+                    const dups = result.duplicates;
+                    const lines = dups.slice(0, 10).map(d =>
+                        `• ${d.publicationName} | ${d.client} | ${d.scheduledDate} | ${d.size} (Existing RO: ${d.existingRONumber})`
+                    );
+                    if (dups.length > 10) {
+                        lines.push(`...and ${dups.length - 10} more matching ad(s).`);
+                    }
+                    const msg = `⚠️ Possible duplicate ad(s) found in the last 100 rows:\n\n${lines.join('\n')}\n\nDo you still want to generate new RO(s)?`;
+                    return confirm(msg);
+                }
+            } catch (err) {
+                console.warn('Duplicate ad check failed (continuing):', err);
+            }
+            return true;
+        }
+
+        async function reserveBatchRONumbers(count, jobType, jobId) {
             try {
                 const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: JSON.stringify({
                         action: 'reserveBatchRONumbers',
-                        count: count
+                        count: count,
+                        jobType: jobType || 'batch',
+                        jobId: jobId
                     })
                 });
                 const result = await response.json();
-                if (result.success) {
-                    return result.startRONumber;
-                }
-            } catch (err) {
-                console.warn('Could not reserve batch range, falling back to sequential calculation:', err);
-            }
-            return null;
-        }
-
-        async function saveBatchToGoogleSheets(batchDataList) {
-            try {
-                const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                    body: JSON.stringify({
-                        action: 'saveBatchReleaseOrders',
-                        data: batchDataList
-                    })
-                });
-                const result = await response.json();
-                if (!result.success) {
-                    throw new Error(result.message || 'Batch sheet save failed');
+                if (result.locked) {
+                    updateJobLockBanner(result.job || { type: 'batch', startedAt: Date.now() });
+                } else if (result.success) {
+                    updateJobLockBanner(null);
                 }
                 return result;
             } catch (err) {
-                // If CORS blocks reading JSON from GAS Web App, fallback to standard post verification
-                console.warn('Standard response read error, checking submission fallback:', err);
-                return { success: true, count: batchDataList.length };
+                console.error('Could not reserve RO number(s):', err);
+                return { success: false, message: 'Could not reach Google Sheets to reserve RO number(s): ' + err.message };
             }
+        }
+
+        async function saveBatchToGoogleSheets(batchDataList, requestId, jobId) {
+            const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                    action: 'saveBatchReleaseOrders',
+                    data: batchDataList,
+                    requestId: requestId,
+                    jobId: jobId
+                })
+            });
+            const result = await response.json();
+            if (!result.success) {
+                throw new Error(result.message || 'Batch sheet save failed');
+            }
+            return result;
         }
 
         async function generateBatchZip() {
             if (!extractedBatchRows || extractedBatchRows.length === 0) {
                 alert("No newspaper rows to generate!");
+                return;
+            }
+            if (isSubmitting) {
+                showStatus('info', 'A generation is already in progress in this tab. Please wait.');
                 return;
             }
 
@@ -1979,26 +2092,51 @@
             const progressFill = document.getElementById('batchProgressFill');
             const progressText = document.getElementById('batchProgressText');
 
+            isSubmitting = true;
             btn.disabled = true;
             progressContainer.style.display = 'block';
+
+            const jobId = generateUniqueId();
+            const requestId = generateUniqueId();
+            let lockAcquired = false;
+            let savedToSheet = false;
 
             try {
                 const total = extractedBatchRows.length;
 
-                // 1. Right after review when generating: confirm atomic reservation with Google Apps Script
-                progressFill.style.width = '10%';
-                progressText.textContent = `Reserving ${total} sequential R.O. numbers in Google Sheets...`;
-                
-                const reservedStart = await reserveBatchRONumbers(total);
-                if (reservedStart) {
-                    batchStartingRONumber = reservedStart;
+                // 1. In Live Mode: check last 100 rows for duplicate ads, then atomically acquire lock & reserve N RO numbers
+                if (!isSafeDevMode) {
+                    progressFill.style.width = '5%';
+                    progressText.textContent = 'Checking last 100 rows for duplicate ads...';
+                    const candidateItems = extractedBatchRows.map((row, i) => buildBatchROItem(row, i));
+                    const shouldProceed = await confirmIfDuplicateAds(candidateItems);
+                    if (!shouldProceed) {
+                        progressText.textContent = 'Cancelled — no RO numbers were reserved.';
+                        showStatus('info', 'Batch generation cancelled due to duplicate ad warning.');
+                        return;
+                    }
+
+                    progressFill.style.width = '10%';
+                    progressText.textContent = `Acquiring lock & reserving ${total} sequential R.O. numbers in Google Sheets...`;
+
+                    const reserveResult = await reserveBatchRONumbers(total, 'batch', jobId);
+                    if (!reserveResult || !reserveResult.success) {
+                        const errMsg = (reserveResult && reserveResult.message) || 'Could not reserve sequential RO numbers. Generation aborted.';
+                        progressText.textContent = errMsg;
+                        showStatus('error', errMsg);
+                        return;
+                    }
+
+                    lockAcquired = true;
+                    batchStartingRONumber = reserveResult.startRONumber;
                     extractedBatchRows.forEach((row, i) => {
                         row.roNumber = getSequentialRONumber(batchStartingRONumber, i);
                     });
                     renderBatchPreviewTable(extractedBatchRows);
-                } else if (!batchStartingRONumber) {
-                    await fetchNextRONumber();
-                    batchStartingRONumber = nextRONumber;
+                } else {
+                    if (!batchStartingRONumber) {
+                        batchStartingRONumber = nextRONumber || 'DEMO/0001';
+                    }
                     extractedBatchRows.forEach((row, i) => {
                         row.roNumber = getSequentialRONumber(batchStartingRONumber, i);
                     });
@@ -2029,11 +2167,13 @@
                     zip.file(filename, pdfBytes);
                 }
 
-                // 3. ATOMIC Google Sheets bulk sync in strict ascending order (0 omitted records)
+                // 3. ATOMIC Google Sheets bulk sync in strict ascending order (idempotent, releases lock on save)
                 if (!isSafeDevMode) {
                     progressFill.style.width = '75%';
                     progressText.textContent = `Syncing all ${total} records to Google Sheets in ascending order...`;
-                    await saveBatchToGoogleSheets(allRODataItems);
+                    await saveBatchToGoogleSheets(allRODataItems, requestId, jobId);
+                    savedToSheet = true;
+                    updateJobLockBanner(null);
                     console.log(`Successfully synced ${total} ROs to Google Sheet tracker.`);
                 } else {
                     console.log(`[Safe Mode] Skipped saving ${total} ROs to Google Sheet.`);
@@ -2070,8 +2210,13 @@
 
             } catch (err) {
                 console.error('Batch generation error:', err);
+                progressText.textContent = 'Batch generation failed: ' + err.message;
                 showStatus('error', 'Batch generation failed: ' + err.message);
             } finally {
+                if (lockAcquired && !savedToSheet && !isSafeDevMode) {
+                    await releaseJobLock(jobId);
+                }
+                isSubmitting = false;
                 btn.disabled = false;
             }
         }
@@ -2217,24 +2362,77 @@
 
         // ==================== GENERATE SINGLE RELEASE ORDER ====================
         async function generateReleaseOrder() {
+            if (isSubmitting) {
+                showStatus('info', 'A generation is already in progress in this tab. Please wait.');
+                return;
+            }
+
+            if (isEditMode && !nextRONumber) {
+                showStatus('error', 'Please load an existing RO Number before updating.');
+                return;
+            }
+
             const btn = document.getElementById('generateBtn');
+            const originalLabel = isEditMode ? 'Update & Re-Generate PDF' : 'Generate Release Order';
+            isSubmitting = true;
             btn.disabled = true;
             btn.innerHTML = '<span class="loading"></span> Generating...';
 
+            const jobId = generateUniqueId();
+            const requestId = generateUniqueId();
+            let lockAcquired = false;
+            let savedToSheet = false;
+
             try {
+                if (!isSafeDevMode && !isEditMode) {
+                    btn.innerHTML = '<span class="loading"></span> Checking duplicates...';
+                    const previewData = collectFormData();
+                    const shouldProceed = await confirmIfDuplicateAds([previewData]);
+                    if (!shouldProceed) {
+                        showStatus('info', 'Generation cancelled due to duplicate ad warning.');
+                        return;
+                    }
+
+                    btn.innerHTML = '<span class="loading"></span> Reserving RO...';
+                    const reserveResult = await reserveBatchRONumbers(1, 'single', jobId);
+                    if (!reserveResult || !reserveResult.success) {
+                        throw new Error((reserveResult && reserveResult.message) || 'Could not reserve a unique RO number.');
+                    }
+                    lockAcquired = true;
+                    nextRONumber = reserveResult.startRONumber;
+                    document.getElementById('nextRONumber').textContent = nextRONumber;
+                } else if (!nextRONumber) {
+                    if (isSafeDevMode) {
+                        nextRONumber = 'DEMO/0001';
+                    } else {
+                        throw new Error('RO Number not loaded. Please refresh the page.');
+                    }
+                }
+
+                btn.innerHTML = '<span class="loading"></span> Building PDF...';
                 const formData = collectFormData();
                 const pdfBytes = await fillPDFTemplate(formData);
 
                 if (!isSafeDevMode) {
-                    const savePromise = saveToGoogleSheets(formData);
-                    await downloadPDF(pdfBytes, `${formData.publicationName}-${nextRONumber.split('/')[1]}.pdf`);
-                    await savePromise;
-                    showStatus('success', `Release Order ${nextRONumber} generated and saved to Google Sheets!`);
+                    btn.innerHTML = '<span class="loading"></span> Saving to Sheet...';
+                    const saveResult = await saveToGoogleSheets(formData, requestId, lockAcquired ? jobId : null);
+                    savedToSheet = true;
+                    updateJobLockBanner(null);
+
+                    const roSuffix = (formData.roNumber || '').split('/')[1] || 'RO';
+                    await downloadPDF(pdfBytes, `${formData.publicationName}-${roSuffix}.pdf`);
+
+                    if (saveResult && saveResult.duplicate) {
+                        showStatus('info', `Release Order ${formData.roNumber} was already saved (duplicate skipped).`);
+                    } else {
+                        showStatus('success', `Release Order ${formData.roNumber} ${isEditMode ? 'updated' : 'generated and saved'} to Google Sheets!`);
+                    }
                     await fetchNextRONumber();
                 } else {
                     console.log('[Safe Mode] Skipped saving to Google Sheet:', formData);
-                    await downloadPDF(pdfBytes, `${formData.publicationName}-${nextRONumber.split('/')[1]}.pdf`);
-                    showStatus('success', `[Safe Dev Mode] Release Order ${nextRONumber} PDF generated! (Sheet update skipped)`);
+                    const roSuffix = (formData.roNumber || '').split('/')[1] || 'RO';
+                    await downloadPDF(pdfBytes, `${formData.publicationName}-${roSuffix}.pdf`);
+                    showStatus('success', `[Safe Dev Mode] Release Order ${formData.roNumber} PDF generated! (Sheet update skipped)`);
                 }
                 resetFormSmartly();
 
@@ -2242,8 +2440,12 @@
                 showStatus('error', 'Failed: ' + error.message);
                 console.error('Error generating R.O.:', error);
             } finally {
+                if (lockAcquired && !savedToSheet && !isSafeDevMode) {
+                    await releaseJobLock(jobId);
+                }
+                isSubmitting = false;
                 btn.disabled = false;
-                btn.innerHTML = 'Generate Release Order';
+                btn.innerHTML = originalLabel;
             }
         }
 
@@ -2362,20 +2564,24 @@
         }
 
         // ==================== SAVE TO GOOGLE SHEETS ====================
-        async function saveToGoogleSheets(data) {
+        async function saveToGoogleSheets(data, requestId, jobId) {
             const action = isEditMode ? 'updateReleaseOrder' : 'saveReleaseOrder';
-            try {
-                const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
-                    method: 'POST',
-                    mode: 'no-cors',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: action, data: data })
-                });
-                console.log('Data sent to Google Sheets (' + action + ') for ' + data.roNumber);
-            } catch (error) {
-                console.error('Error saving to Google Sheets:', error);
-                throw new Error('Could not save to tracking sheet');
+            const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                    action: action,
+                    data: data,
+                    requestId: requestId || undefined,
+                    jobId: jobId || undefined
+                })
+            });
+            const result = await response.json();
+            if (!result.success) {
+                throw new Error(result.message || 'Could not save to tracking sheet');
             }
+            console.log('Data confirmed in Google Sheets (' + action + ') for ' + data.roNumber, result);
+            return result;
         }
 
         // ==================== STATUS MESSAGE ====================
